@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
-
+import torch.nn.functional as F 
 
 DROP_COLS = ['frame']      # frame index carries no pose information (and can leak clip start offsets)
 
@@ -31,35 +31,51 @@ def compute_norm_stats(tables: list[pd.DataFrame], feature_cols: list[str]):
 
     return mean, std
 
+def pool_side_stats(feature_cols, mean, std):
+    idx = {c: i for i, c in enumerate(feature_cols)}
+    for c, i in idx.items():
+        if c.startswith('left_'):
+            j = idx.get('right_' + c[len('left_'):])
+            if j is not None:
+                m = (mean[i] + mean[j]) / 2
+                var = (std[i]**2 + std[j]**2) / 2 + ((mean[i] - mean[j]) / 2)**2
+                mean[i] = mean[j] = m
+                std[i] = std[j] = np.sqrt(var)
+    return mean, std
+
 #-------------------------------------------------------------------------------------------------------------------------------
 
 class FencingDataset(Dataset):
     """
     One item = one clip.
         X: (T, n_features) float32, laid out as
-              [0 : F]       standardized features, NaN -> 0 (the train mean)
-              [F : 2F]      missing flags, 1 where the value was NaN        (only if add_mask)
+              [0 : F]       standardized features (clipped to +-5), NaN -> 0 (the train mean)
               [last]        padding flag, 0 here, set to 1 by pad_clips_in_batch   (only if pad_flag)
         y: scalar long tensor
+    If augment=True (train split only), each access returns a freshly altered copy of the clip.
     """
 
-    def __init__(self, tables, labels, feature_cols, mean, std, add_mask=False, pad_flag=True, names=None):
+    def __init__(self, tables, labels, feature_cols, mean, std, pad_flag=True, names=None, augment=False):
         self.labels = torch.as_tensor(labels, dtype=torch.long)
         self.names = list(names) if names is not None else [str(i) for i in range(len(tables))]
         self.feature_cols = feature_cols
-        self.add_mask = add_mask
         self.pad_flag = pad_flag
-        self.n_features = len(feature_cols) * (2 if add_mask else 1) + (1 if pad_flag else 0)
+        self.augment = augment
+        self.n_features = len(feature_cols) + (1 if pad_flag else 0)
+
+        # Continuous channels only: the binary *_missing flags shouldn't get noise.
+        # Valid indices because the features come first in the clip layout.
+        self.cont_cols = torch.tensor([i for i, c in enumerate(feature_cols)
+                                       if not c.endswith('_missing')])
         self.clips = []
 
         for table in tables:
             values = table[feature_cols].to_numpy(dtype=np.float32)
             missing = np.isnan(values)
             values = (values - mean) / std
+            values = np.clip(values, -5, 5)                           
             values[missing] = 0.0                                     # fill AFTER standardizing so it equals the mean
             parts = [values]
-            if add_mask:
-                parts.append(missing.astype(np.float32))
             if pad_flag:
                 parts.append(np.zeros((len(values), 1), dtype=np.float32))
             clip = np.concatenate(parts, axis=1)
@@ -69,7 +85,31 @@ class FencingDataset(Dataset):
         return len(self.clips)
 
     def __getitem__(self, idx):
-        return self.clips[idx], self.labels[idx]
+        clip = self.clips[idx]
+        if self.augment:
+            clip = self._augment(clip)                                # stored clip is never modified
+        return clip, self.labels[idx]
+
+    def _augment(self, clip):
+        x = clip.clone()
+
+        # 1. Drop part of the idle start (clips begin at the en-garde position)
+        cut = int(np.random.uniform(0, 0.15) * len(x))
+        if len(x) - cut >= 12:
+            x = x[cut:]
+
+        # # 2. Mild time stretch (velocity features are not rescaled, so keep the range small)
+        # new_T = max(12, int(round(len(x) * np.random.uniform(0.9, 1.1))))
+        # x = F.interpolate(x.T.unsqueeze(0), size=new_T,
+        #                   mode='linear', align_corners=False).squeeze(0).T
+
+        # 3. Jitter on continuous channels only
+        x[:, self.cont_cols] += 0.05 * torch.randn(len(x), len(self.cont_cols))
+
+        # 4. Randomly zero ~10% of channels for the whole clip
+        x = x * (torch.rand(x.shape[1]) > 0.1).float()
+
+        return x
 
     @property
     def targets(self):
@@ -104,20 +144,22 @@ def class_weights(labels, n_classes: int = 3) -> torch.Tensor:
 #-------------------------------------------------------------------------------------------------------------------------------
 
 def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
-                      add_mask=False, pad_flag=True):
+                      pad_flag=True, augment_train=True):               # NEW: augment_train
     """
-        train / val / test: each a (tables, labels) tuple
+        train / val / test: each a (tables, labels, names) tuple
         return: dict with datasets, loaders and the normalization stats (save these for inference)
     """
     feature_cols = get_feature_cols(train[0])
     mean, std = compute_norm_stats(train[0], feature_cols)
+    mean, std = pool_side_stats(feature_cols=feature_cols, mean=mean, std=std)
 
     datasets = {}
     for split_name, split in [('train', train), ('val', val), ('test', test)]:
         tables, labels, *rest = split
         datasets[split_name] = FencingDataset(tables, labels, feature_cols, mean, std,
-                                            add_mask, pad_flag,
-                                            names=rest[0] if rest else None)
+                                              pad_flag,
+                                              names=rest[0] if rest else None,
+                                              augment=(split_name == 'train' and augment_train))   
 
     pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
     g = torch.Generator().manual_seed(seed)
@@ -129,9 +171,9 @@ def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
         'test': DataLoader(datasets['test'], batch_size=batch_size, shuffle=False,
                            collate_fn=pad_clips, num_workers=num_workers),
     }
-    return {'datasets': datasets, 
+    return {'datasets': datasets,
             'loaders': loaders,
-            'feature_cols': feature_cols, 
-            'mean': mean, 
+            'feature_cols': feature_cols,
+            'mean': mean,
             'std': std,
             'n_features': datasets['train'].n_features}

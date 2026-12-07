@@ -3,7 +3,7 @@ import pandas as pd
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
-
+import torch.nn.functional as F
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
@@ -135,3 +135,90 @@ class GRU(nn.Module):
         # Mean over real frames only
         out = (out * valid.unsqueeze(-1)).sum(dim=1) / lengths.unsqueeze(1)
         return self.classifier(out)
+
+def view_indices(feature_cols):
+    """Column positions for the left fencer, right fencer, and shared (fencer-independent) features"""
+    L = [c for c in feature_cols if c.startswith('left_')]
+    R = [c for c in feature_cols if c.startswith('right_')]
+    assert [c[len('left_'):] for c in L] == [c[len('right_'):] for c in R], "left/right columns must pair up"
+    S = [c for c in feature_cols if not c.startswith(('left_', 'right_'))]
+    pos = {c: i for i, c in enumerate(feature_cols)}
+    anti = [k for k, c in enumerate(S) if c in ('dy_apart', 'fwd_speed_diff')]   # flip sign when fencers swap
+    return [pos[c] for c in L], [pos[c] for c in R], [pos[c] for c in S], anti
+
+
+class ResTCN(nn.Module):
+    """Residual dilated conv stack with attention pooling over REAL frames. Receptive field = 127 frames"""
+
+    def __init__(self, in_ch, hidden, dilations=(1, 2, 4, 8, 16, 32), kernel_size=3, block_dropout=0.15):
+        super().__init__()
+        self.inp = nn.Conv1d(in_ch, hidden, 1)
+        self.blocks = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv1d(hidden, hidden, kernel_size,
+                          padding=d * (kernel_size - 1) // 2, dilation=d),
+                ChannelNorm(hidden),
+                nn.ReLU(),
+                nn.Dropout1d(block_dropout),
+            ) for d in dilations
+        ])
+        self.attn = nn.Linear(hidden, 1)
+
+    def forward(self, x, mask):                       # x: (B, T, C), mask: (B, T) True on real frames
+        m = mask.unsqueeze(1)                         # (B, 1, T)
+        h = self.inp(x.transpose(1, 2)) * m
+        for block in self.blocks:
+            h = (h + block(h)) * m                    # residual; padded frames stay 0
+        h = h.transpose(1, 2)                         # (B, T, H)
+        a = self.attn(h).squeeze(-1).masked_fill(~mask, float('-inf')).softmax(dim=1)
+        return (a.unsqueeze(-1) * h).sum(dim=1)       # (B, H)
+
+class ResTCNClassifier(nn.Module):
+    """Same interface as TCN: ResTCNClassifier(input_shape, hidden_units, output_shape)"""
+
+    def __init__(self, input_shape, hidden_units, output_shape, dropout=0.3, **tcn_kwargs):
+        super().__init__()
+        # input_shape = N_FEATURES, which includes the pad-flag channel, so drop 1 for the real features
+        self.enc = ResTCN(in_ch=input_shape - 1, hidden=hidden_units, **tcn_kwargs)
+        self.classifier = nn.Sequential(nn.Dropout(dropout),
+                                        nn.Linear(hidden_units, output_shape))
+
+    def forward(self, x):                                # x: (batch, T, features + pad flag)
+        mask = valid_mask(x)                             # (batch, T), True on real frames
+        return self.classifier(self.enc(x[..., :-1], mask))
+
+class ROWNet(nn.Module):
+    """
+    Scores each fencer in the context of the other, then compares the scores.
+    Expects pad_flag=True (last channel) and the tables with the right fencer's direction swapped.
+    Swapping the two fencers exactly swaps the left/right logits.
+    """
+
+    def __init__(self, feature_cols, hidden=24, dropout=0.3, block_dropout=0.15):
+        super().__init__()
+        L, R, S, anti = view_indices(feature_cols)
+        for name, idx in [('left_idx', L), ('right_idx', R), ('shared_idx', S)]:
+            self.register_buffer(name, torch.tensor(idx, dtype=torch.long))
+        sign = torch.ones(len(S))
+        sign[anti] = -1.0
+        self.register_buffer('sign', sign)
+
+        self.enc = ResTCN(in_ch=2 * len(L) + len(S), hidden=hidden, block_dropout=block_dropout)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden, 1))
+        self.k = nn.Parameter(torch.tensor(1.0))      # how sharply a score gap pushes away from "simul"
+        self.c = nn.Parameter(torch.tensor(0.0))      # base simul logit
+
+    def score(self, me, opp, shared, mask):
+        h = self.enc(torch.cat([me, opp, shared], dim=-1), mask)
+        return self.head(h).squeeze(-1)
+
+    def forward(self, x):                             # x: (B, T, F + 1)
+        mask = valid_mask(x)
+        L, R, S = x[..., self.left_idx], x[..., self.right_idx], x[..., self.shared_idx]
+        sL = self.score(L, R, S, mask)                # left fencer's case
+        sR = self.score(R, L, S * self.sign, mask)    # same function, roles swapped
+        d = sL - sR                                   # flips sign when the fencers swap
+        simul = self.c - F.softplus(self.k) * d.abs() # simul = no clear priority
+        return torch.stack([d, -d, simul], dim=-1)    # [left, right, simul]
+
+

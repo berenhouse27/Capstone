@@ -41,7 +41,7 @@ def group_key(clip_name: str) -> str:
 
         return: key of the original clip
     """
-    match = re.fullmatch(r'(left|right|simul)(_mirrored)?_(\d+)', clip_name)
+    match = re.fullmatch(r'(left_|right_|simul_)(mirrored_)?(\d+)', clip_name)
     if not match:
         return clip_name                                  # unknown name: its own group
     label, mirrored, number = match.groups()
@@ -54,7 +54,7 @@ def split_data(data_folder: Path,
                train_p: float,
                test_p: float,
                seed: int = 0,
-               mirrors_in_eval: bool = True) -> dict:
+               mirrors_in_eval: bool = False) -> dict:
     """
     Split clip folders into train / test / validation, keeping each clip with its mirrored copy
         data_folder: folder containing one subfolder per class, each holding clip folders
@@ -523,4 +523,3 @@ def train(model: torch.nn.Module,
     return history
 
 #-------------------------------------------------------------------------------------------------------------------------------
-
