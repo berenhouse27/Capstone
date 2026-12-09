@@ -21,7 +21,9 @@ from timeit import default_timer as timer
 
 import json
 
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, accuracy_score
+
+from load_data import build_dataloaders, class_weights
 
 import math
 
@@ -29,32 +31,11 @@ import math
 #----------------------------- Splitting / Sampling Data -----------------------------------------------------------------------
 #-------------------------------------------------------------------------------------------------------------------------------
 
-OPPOSITE = {'left': 'right', 'right': 'left', 'simul': 'simul'}
-
-
-def group_key(clip_name: str) -> str:
-    """
-    Give a clip and its mirrored copy the same key, so they always land in the same split
-        right26         -> 'right26'
-        left_mirrored26 -> 'right26'   (mirroring swaps left and right, simul stays simul)
-        simul_mirrored3 -> 'simul3'
-
-        return: key of the original clip
-    """
-    match = re.fullmatch(r'(left_|right_|simul_)(mirrored_)?(\d+)', clip_name)
-    if not match:
-        return clip_name                                  # unknown name: its own group
-    label, mirrored, number = match.groups()
-    original_label = OPPOSITE[label] if mirrored else label
-    return f'{original_label}{number}'
-
-
 def split_data(data_folder: Path,
                output_folder: Path,
                train_p: float,
                test_p: float,
-               seed: int = 0,
-               mirrors_in_eval: bool = False) -> dict:
+               seed: int = 0) -> dict:
     """
     Split clip folders into train / test / validation, keeping each clip with its mirrored copy
         data_folder: folder containing one subfolder per class, each holding clip folders
@@ -62,7 +43,6 @@ def split_data(data_folder: Path,
         train_p: fraction of groups for training
         test_p: fraction of groups for testing. Whatever is left over goes to validation
         seed: random seed, so the split can be reproduced
-        mirrors_in_eval: if False, mirrored copies are only kept in train, so test/validation are real footage only
 
         return: dict of {split name: list of 'class/clip' strings}
     """
@@ -76,7 +56,7 @@ def split_data(data_folder: Path,
     groups_by_class = {}                                   # {original class: {group key: [clip folders]}}
     for class_dir in sorted(p for p in data_folder.iterdir() if p.is_dir()):
         for clip_dir in sorted(p for p in class_dir.iterdir() if p.is_dir()):
-            key = group_key(clip_dir.name)
+            key = clip_dir.name
             original_class = re.match(r'(left|right|simul)', key)
             original_class = original_class.group(1) if original_class else class_dir.name
             groups_by_class.setdefault(original_class, {}).setdefault(key, []).append(clip_dir)
@@ -99,10 +79,6 @@ def split_data(data_folder: Path,
         for split, split_keys in assignment.items():
             for key in split_keys:
                 for clip_dir in groups[key]:
-                    is_mirror = '_mirrored' in clip_dir.name
-                    if is_mirror and split != 'train' and not mirrors_in_eval:
-                        continue
-
                     dest = output_folder / split / clip_dir.parent.name / clip_dir.name
                     shutil.copytree(clip_dir, dest)
                     splits[split].append(f'{clip_dir.parent.name}/{clip_dir.name}')
@@ -296,6 +272,88 @@ def plot_conf_matrix(model, dataloader, class_names, device):
     print(classification_report(targets.numpy(), preds.numpy(),
                                 labels=list(range(len(class_names))),
                                 target_names=class_names, zero_division=0))
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
+def aggregate_experiment_seeds(experiment_results, min_epochs=15):
+    
+    seed_dfs = {}
+
+    for seed, results in experiment_results.items():
+        epoch_count = results['epochs']
+
+        if epoch_count < min_epochs:
+            continue
+
+        # Convert history to DataFrame
+        df = pd.DataFrame({
+            key: value
+            for key, value in results.items()
+            if key != "epochs"
+        })
+
+        seed_dfs[seed] = df
+
+    cutoff_epoch = min(len(df) for df in seed_dfs.values())
+
+    seed_dfs = {
+        seed: df.iloc[:cutoff_epoch]
+        for seed, df in seed_dfs.items()
+    }
+
+    combined = pd.concat(seed_dfs,
+                         names=['seed','epoch'])
+
+    # Calculate mean and standard deviation per epoch
+    aggregated_results = combined.groupby(level="epoch").agg(["mean", "std"])
+
+    return aggregated_results
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
+def compare_aggregated_results(experiments):
+    metrics = [
+        ("train_loss", "Training Loss"),
+        ("train_acc", "Training Accuracy"),
+        ("train_f1", "Training Macro F1"),
+        ("val_loss", "Validation Loss"),
+        ("val_acc", "Validation Accuracy"),
+        ("val_f1", "Validation Macro F1")
+    ]
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+    axes = axes.flatten()
+
+    for ax, (metric, title) in zip(axes, metrics):
+
+        for experiment_name, results in experiments.items():
+            epochs = results.index
+
+            mean = results[(metric, "mean")]
+            std = results[(metric, "std")]
+
+            line, = ax.plot(
+                epochs,
+                mean,
+                label=experiment_name
+            )
+
+            ax.fill_between(
+                epochs,
+                mean - std,
+                mean + std,
+                color=line.get_color(),
+                alpha=0.15
+            )
+
+        ax.set_title(title)
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel(title)
+        ax.legend()
+        ax.grid(alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
     
 #-------------------------------------------------------------------------------------------------------------------------------
 #----------------------------- Saving / Loading Results ------------------------------------------------------------------------
@@ -370,8 +428,9 @@ def load_checkpoint(model, optimizer, model_path: Path, device, scheduler=None):
 
     start_epoch = checkpoint["epoch"] + 1
     best_score = checkpoint.get("best_score", 0.0)
-    print(f"Resuming training from epoch {start_epoch}")
+    print(f"Loading model from epoch {start_epoch}")
     return start_epoch, best_score
+
 
 #-------------------------------------------------------------------------------------------------------------------------------
 #----------------------------- Training and Testing ----------------------------------------------------------------------------

@@ -86,9 +86,34 @@ class FencingDataset(Dataset):
 
     def __getitem__(self, idx):
         clip = self.clips[idx]
+        label = self.labels[idx]
         if self.augment:
-            clip = self._augment(clip)                                # stored clip is never modified
-        return clip, self.labels[idx]
+            if np.random.rand() < 0.5: 
+                clip = self._mirror(clip)
+
+                if label == 'left':
+                    label = 'right'
+                elif label == 'right':
+                    label = 'left'
+            
+            clip = self._augment(clip)  
+                                              # stored clip is never modified
+        return clip, label
+    
+
+    def _mirror(self, clip):
+        x = clip.clone()
+
+        # Swap left and right feature columns
+        for i, col in enumerate(self.feature_cols):
+            if col.startswith("left_"):
+                counterpart = "right_" + col[len("left_"):]
+
+                if counterpart in self.feature_cols:
+                    j = self.feature_cols.index(counterpart)
+                    x[:, i], x[:, j] = clip[:, j].clone(), clip[:, i].clone()
+
+        return x
 
     def _augment(self, clip):
         x = clip.clone()
@@ -150,6 +175,7 @@ def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
         return: dict with datasets, loaders and the normalization stats (save these for inference)
     """
     feature_cols = get_feature_cols(train[0])
+
     mean, std = compute_norm_stats(train[0], feature_cols)
     mean, std = pool_side_stats(feature_cols=feature_cols, mean=mean, std=std)
 
@@ -163,6 +189,7 @@ def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
 
     pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
     g = torch.Generator().manual_seed(seed)
+
     loaders = {
         'train': DataLoader(datasets['train'], batch_size=batch_size, shuffle=True,
                             collate_fn=pad_clips, generator=g, num_workers=num_workers),
@@ -171,6 +198,7 @@ def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
         'test': DataLoader(datasets['test'], batch_size=batch_size, shuffle=False,
                            collate_fn=pad_clips, num_workers=num_workers),
     }
+    
     return {'datasets': datasets,
             'loaders': loaders,
             'feature_cols': feature_cols,

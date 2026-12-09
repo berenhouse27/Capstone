@@ -9,6 +9,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from load_data import class_weights
+
 
 class baseline_regression():
     def __init__(self, last_n=30, C=0.1):
@@ -58,6 +60,24 @@ class ChannelNorm(nn.Module):
     def forward(self, x):                      # x: (batch, ch, T)
         return self.norm(x.transpose(1, 2)).transpose(1, 2)
 
+class FocalLoss(nn.Module):
+    def __init__(self, weight=None, gamma=2.0):
+        super().__init__()
+        self.weight = weight
+        self.gamma = gamma
+
+    def forward(self, inputs, targets):
+        ce_loss = F.cross_entropy(
+            inputs,
+            targets,
+            weight=self.weight,
+            reduction="none"
+        )
+
+        pt = torch.exp(-ce_loss)
+        focal_loss = (1 - pt) ** self.gamma * ce_loss
+
+        return focal_loss.mean()
     
 class TCN(nn.Module):
     """Expects the dataset to be built with pad_flag=True (last input channel = padding flag)"""
