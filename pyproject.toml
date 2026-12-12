@@ -1,0 +1,19 @@
+[project]
+name = "capstone"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "ipykernel>=7.4.0",
+    "ipywidgets>=8.1.9",
+    "lap>=0.5.14",
+    "mlxtend>=0.25.0",
+    "nvidia-cuda-cupti>=13.5.76",
+    "nvidia-cuda-runtime>=13.5.76",
+    "nvidia-cufft>=12.5.0.65",
+    "nvidia-cufile>=1.20.1.14",
+    "nvidia-cusolver>=12.4.2.4",
+    "nvidia-nvtx>=13.5.76",
+    "torchmetrics>=1.9.0",
+    "tqdm>=4.70.1",
+    "ultralytics>=8.4.231",
+]

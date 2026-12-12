@@ -7,8 +7,9 @@ __pycache__/
 models/
 
 experiments/
-V1experiments/
 
 *.json
+*.csv
 *.mp4
 *.pt
+

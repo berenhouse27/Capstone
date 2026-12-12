@@ -102,7 +102,7 @@ def load_split(split_dir: Path):
     CLASS_TO_IDX = {name: i for i, name in enumerate(CLASS_NAMES)}
 
 
-    tables, labels, names = [], [], []
+    tables, labels, clip_names = [], [], []
 
     for class_dir in sorted(p for p in split_dir.iterdir() if p.is_dir()):
         for clip_dir in sorted(p for p in class_dir.iterdir() if p.is_dir()):
@@ -112,9 +112,9 @@ def load_split(split_dir: Path):
 
             tables.append(table)
             labels.append(CLASS_TO_IDX[class_dir.name])
-            names.append(clip_dir.name)
+            clip_names.append(clip_dir.name)
 
-    return tables, labels, names
+    return tables, labels, clip_names, CLASS_TO_IDX
 
 #-------------------------------------------------------------------------------------------------------------------------------
 #----------------------------- Miscellaneous -----------------------------------------------------------------------------------
@@ -131,6 +131,7 @@ def print_train_time(start_timer, end_timer, device):
 
 def predict_clips(model, dataset, class_names, device, n=3, plot=True,
                   return_details=False, max_cols=3):
+    
     k = len(dataset) if n is None else min(n, len(dataset))
     indices = random.sample(range(len(dataset)), k=k)
 
@@ -157,7 +158,7 @@ def predict_clips(model, dataset, class_names, device, n=3, plot=True,
                 'clip_id': clip_id, 'index': i,
                 'actual': class_names[actual], 'predicted': class_names[pred],
                 'correct': int(pred == actual),
-                **{f'p_{c}': probs[j].item() for j, c in enumerate(class_names)},
+                **{f'p_{class_name}': probs[j].item() for j, class_name in enumerate(class_names)},
             })
 
             if plot:
@@ -180,7 +181,7 @@ def predict_clips(model, dataset, class_names, device, n=3, plot=True,
     if return_details:
         return pd.DataFrame(records)
     
-    return [r['correct'] for r in records]
+    return records
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
@@ -275,17 +276,14 @@ def plot_conf_matrix(model, dataloader, class_names, device):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def aggregate_experiment_seeds(experiment_results, min_epochs=15):
-    
+def aggregate_experiment_seeds(experiment_results, cutoff=True, min_epochs=15):
+
     seed_dfs = {}
 
     for seed, results in experiment_results.items():
-        epoch_count = results['epochs']
-
-        if epoch_count < min_epochs:
+        if results["epochs"] < min_epochs:
             continue
 
-        # Convert history to DataFrame
         df = pd.DataFrame({
             key: value
             for key, value in results.items()
@@ -294,24 +292,25 @@ def aggregate_experiment_seeds(experiment_results, min_epochs=15):
 
         seed_dfs[seed] = df
 
-    cutoff_epoch = min(len(df) for df in seed_dfs.values())
+    if not seed_dfs:
+        raise ValueError("No seeds meet the minimum epoch requirement.")
 
-    seed_dfs = {
-        seed: df.iloc[:cutoff_epoch]
-        for seed, df in seed_dfs.items()
-    }
+    if cutoff:
+        cutoff_epoch = min(len(df) for df in seed_dfs.values())
+        seed_dfs = {
+            seed: df.iloc[:cutoff_epoch]
+            for seed, df in seed_dfs.items()
+        }
 
-    combined = pd.concat(seed_dfs,
-                         names=['seed','epoch'])
+    combined = pd.concat(seed_dfs, names=["seed", "epoch"])
 
-    # Calculate mean and standard deviation per epoch
     aggregated_results = combined.groupby(level="epoch").agg(["mean", "std"])
 
     return aggregated_results
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def compare_aggregated_results(experiments):
+def compare_aggregated_results(aggregates, experiment_names=None):
     metrics = [
         ("train_loss", "Training Loss"),
         ("train_acc", "Training Accuracy"),
@@ -326,7 +325,11 @@ def compare_aggregated_results(experiments):
 
     for ax, (metric, title) in zip(axes, metrics):
 
-        for experiment_name, results in experiments.items():
+        for experiment_name, results in aggregates.items():
+
+            if (experiment_names != None) and (experiment_name not in experiment_names):
+                continue
+
             epochs = results.index
 
             mean = results[(metric, "mean")]
@@ -416,19 +419,25 @@ def save_model_state(model, optimizer, epoch, model_save_path: Path, scheduler=N
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def load_checkpoint(model, optimizer, model_path: Path, device, scheduler=None):
+def load_checkpoint(model, model_path: Path, device, optimizer=None, scheduler=None):
     if not model_path.exists():
         return 0, 0.0
 
     checkpoint = torch.load(model_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+
+    if optimizer and checkpoint['optimizer_state_dict']:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+
     if scheduler and checkpoint['scheduler_state_dict']:
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
     start_epoch = checkpoint["epoch"] + 1
+    
     best_score = checkpoint.get("best_score", 0.0)
+
     print(f"Loading model from epoch {start_epoch}")
+
     return start_epoch, best_score
 
 
@@ -522,7 +531,7 @@ def train(model: torch.nn.Module,
 
     # Resume: load weights, then trim the saved history to the epoch we resume from
     if save:
-        start_epoch, best_score = load_checkpoint(model, optimizer, model_path, device, scheduler=scheduler)
+        start_epoch, best_score = load_checkpoint(model, model_path, device, optimizer=optimizer, scheduler=scheduler)
         if start_epoch > 0 and result_path.is_file():
             previous = save_and_load_results(path=result_path)
             for key, value in previous.items():

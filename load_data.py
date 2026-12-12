@@ -168,8 +168,37 @@ def class_weights(labels, n_classes: int = 3) -> torch.Tensor:
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
+def build_dataloader(data, batch_size=16, seed=0, pad_flag=True, augment=False):
+
+    feature_cols = get_feature_cols(data[0])
+
+    mean, std = compute_norm_stats(data[0], feature_cols)
+    mean, std = pool_side_stats(feature_cols=feature_cols, mean=mean, std=std)
+
+    
+    tables, labels, names = data
+
+    dataset = FencingDataset(tables, labels, feature_cols, mean, std,
+                                pad_flag,
+                                names=names,
+                                augment=augment)   
+
+    pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
+    g = torch.Generator().manual_seed(seed)
+
+    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+
+    return {'dataset': dataset,
+            'loader': dataloader,
+            'feature_cols': feature_cols,
+            'mean': mean,
+            'std': std,
+            'n_features': dataset.n_features}
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
 def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
-                      pad_flag=True, augment_train=True):               # NEW: augment_train
+                      pad_flag=True, augment_train=False):               
     """
         train / val / test: each a (tables, labels, names) tuple
         return: dict with datasets, loaders and the normalization stats (save these for inference)
