@@ -115,7 +115,7 @@ def build_optimizer(model, config):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_training_components(model, config, train_labels):
+def build_training_components(model, config, train_labels, device='cpu'):
     optimizer = build_optimizer(model, config)
 
     if config["scheduler"]:
@@ -123,7 +123,7 @@ def build_training_components(model, config, train_labels):
     else:
         scheduler = None
 
-    loss_fn = build_loss(config, train_labels)
+    loss_fn = build_loss(config, train_labels, device=device)
 
     return optimizer, scheduler, loss_fn
 
@@ -191,7 +191,7 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
     val_loader = data["loaders"]["val"]
 
     # Build model and training components
-    model = build_model(config, data["feature_cols"])
+    model = build_model(config=config, feature_cols=data["feature_cols"], device=device)
 
     optimizer, scheduler, loss_fn = build_training_components(
         model,
@@ -237,7 +237,7 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
     )
 
     # Evaluate on validation data
-    metrics = evaluate_model(model, val_loader)
+    metrics = evaluate_model(model=model, dataloader=val_loader, device=device)
 
     clear_output(wait=True)
 
@@ -254,7 +254,7 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), skip_existing_exp=True):
+def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), device='cpu', skip_existing_exp=True):
 
     results = []
 
@@ -275,6 +275,7 @@ def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), skip_existi
                 seed=seed,
                 experiment_name=experiment_name,
                 split_data=split_data,
+                device=device,
                 skip_existing_exp=skip_existing_exp
             )
 
