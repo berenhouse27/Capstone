@@ -8,6 +8,8 @@ models/
 
 experiments/
 
+old_experiments/
+
 *.json
 *.csv
 *.mp4
