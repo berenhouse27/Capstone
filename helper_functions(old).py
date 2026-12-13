@@ -23,7 +23,7 @@ import json
 
 from sklearn.metrics import f1_score, accuracy_score
 
-from load_data import build_dataloaders, class_weights
+from helper_functions.loading_data import build_dataloaders, class_weights
 
 import math
 
@@ -116,14 +116,6 @@ def load_split(split_dir: Path):
 
     return tables, labels, clip_names, CLASS_TO_IDX
 
-#-------------------------------------------------------------------------------------------------------------------------------
-#----------------------------- Miscellaneous -----------------------------------------------------------------------------------
-#-------------------------------------------------------------------------------------------------------------------------------
-
-def print_train_time(start_timer, end_timer, device):
-  total_time = end_timer - start_timer
-  print(f"Trained in {total_time:0.6f} seconds on {device}")
-  return total_time
 
 #-------------------------------------------------------------------------------------------------------------------------------
 #----------------------------- Evaluating Model --------------------------------------------------------------------------------
@@ -167,10 +159,11 @@ def predict_clips(model, dataset, class_names, device, n=3, plot=True,
                 if pred != actual:
                     colors[pred] = 'tab:red'
 
-                ax = axes[k]
-                ax.bar(class_names, probs.numpy(), color=colors)
-                ax.set_ylim(0, 1)
-                ax.set_title(f"{clip_id}\nPred: {class_names[pred]} | Actual: {class_names[actual]}", fontsize=9)
+                ax = axes[k] 
+                ax.set_ylim(0, 1.19)  
+                bars = ax.bar(class_names, probs.numpy(), color=colors)
+                ax.bar_label(bars, fmt=lambda v: f"{v:.2%}", padding=3)
+                ax.set_title(f"{clip_id}\nPredicted: {class_names[pred]} \nActual: {class_names[actual]}", fontsize=9)
 
     if plot:
         for ax in axes[len(indices):]:     # hide unused axes in the last row

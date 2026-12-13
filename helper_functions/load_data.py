@@ -1,5 +1,7 @@
 from functools import partial
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import torch
@@ -7,6 +9,34 @@ from torch.utils.data import Dataset, DataLoader
 import torch.nn.functional as F 
 
 DROP_COLS = ['frame']      # frame index carries no pose information (and can leak clip start offsets)
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
+def load_split(split_dir: Path):
+    """
+    Load every clip table in a split folder
+        split_dir: folder like split_data/train, containing class folders of clip folders
+
+        return: tuple of (list of DataFrames, list of integer labels, list of clip names)
+    """
+
+    CLASS_NAMES = ['left', 'right', 'simul']
+    CLASS_TO_IDX = {name: i for i, name in enumerate(CLASS_NAMES)}
+
+
+    tables, labels, clip_names = [], [], []
+
+    for class_dir in sorted(p for p in split_dir.iterdir() if p.is_dir()):
+        for clip_dir in sorted(p for p in class_dir.iterdir() if p.is_dir()):
+            table = pd.read_csv(clip_dir / f'{clip_dir.name}_frames.csv')
+            table = table.sort_values('frame').reset_index(drop=True)
+            table = table.loc[:, ~table.columns.str.endswith('_observed')]     # flags are rebuilt from NaN below
+
+            tables.append(table)
+            labels.append(CLASS_TO_IDX[class_dir.name])
+            clip_names.append(clip_dir.name)
+
+    return tables, labels, clip_names, CLASS_TO_IDX
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
@@ -55,7 +85,7 @@ class FencingDataset(Dataset):
     If augment=True (train split only), each access returns a freshly altered copy of the clip.
     """
 
-    def __init__(self, tables, labels, feature_cols, mean, std, pad_flag=True, names=None, augment=False):
+    def __init__(self, tables, labels, feature_cols, pad_flag=True, names=None, augment=False):
         self.labels = torch.as_tensor(labels, dtype=torch.long)
         self.names = list(names) if names is not None else [str(i) for i in range(len(tables))]
         self.feature_cols = feature_cols
@@ -72,9 +102,8 @@ class FencingDataset(Dataset):
         for table in tables:
             values = table[feature_cols].to_numpy(dtype=np.float32)
             missing = np.isnan(values)
-            values = (values - mean) / std
             values = np.clip(values, -5, 5)                           
-            values[missing] = 0.0                                     # fill AFTER standardizing so it equals the mean
+            values[missing] = 0.0                                     
             parts = [values]
             if pad_flag:
                 parts.append(np.zeros((len(values), 1), dtype=np.float32))
@@ -168,69 +197,43 @@ def class_weights(labels, n_classes: int = 3) -> torch.Tensor:
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_dataloader(data, batch_size=16, seed=0, pad_flag=True, augment=False):
-
-    feature_cols = get_feature_cols(data[0])
-
-    mean, std = compute_norm_stats(data[0], feature_cols)
-    mean, std = pool_side_stats(feature_cols=feature_cols, mean=mean, std=std)
-
-    
-    tables, labels, names = data
-
-    dataset = FencingDataset(tables, labels, feature_cols, mean, std,
-                                pad_flag,
-                                names=names,
-                                augment=augment)   
-
-    pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
-    g = torch.Generator().manual_seed(seed)
-
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-
-    return {'dataset': dataset,
-            'loader': dataloader,
-            'feature_cols': feature_cols,
-            'mean': mean,
-            'std': std,
-            'n_features': dataset.n_features}
-
-#-------------------------------------------------------------------------------------------------------------------------------
-
-def build_dataloaders(train, val, test, batch_size=16, seed=0, num_workers=0,
-                      pad_flag=True, augment_train=False):               
+def build_dataloaders(train=None, val=None, test=None, batch_size=16, seed=0,
+                      num_workers=0, pad_flag=True, augment_train=False):
     """
-        train / val / test: each a (tables, labels, names) tuple
-        return: dict with datasets, loaders and the normalization stats (save these for inference)
+    train / val / test: each a (tables, labels, names) tuple, or None to skip.
+    If train is None, feature_cols, mean and std must be supplied
+    (the stats saved from the training run).
     """
+
     feature_cols = get_feature_cols(train[0])
 
-    mean, std = compute_norm_stats(train[0], feature_cols)
-    mean, std = pool_side_stats(feature_cols=feature_cols, mean=mean, std=std)
-
-    datasets = {}
-    for split_name, split in [('train', train), ('val', val), ('test', test)]:
-        tables, labels, *rest = split
-        datasets[split_name] = FencingDataset(tables, labels, feature_cols, mean, std,
-                                              pad_flag,
-                                              names=rest[0] if rest else None,
-                                              augment=(split_name == 'train' and augment_train))   
-
     pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
-    g = torch.Generator().manual_seed(seed)
 
-    loaders = {
-        'train': DataLoader(datasets['train'], batch_size=batch_size, shuffle=True,
-                            collate_fn=pad_clips, generator=g, num_workers=num_workers),
-        'val': DataLoader(datasets['val'], batch_size=batch_size, shuffle=False,
-                          collate_fn=pad_clips, num_workers=num_workers),
-        'test': DataLoader(datasets['test'], batch_size=batch_size, shuffle=False,
-                           collate_fn=pad_clips, num_workers=num_workers),
-    }
-    
+    n_features = None
+    datasets, loaders = {}, {}
+
+    for split_name, split in [('train', train), ('val', val), ('test', test)]:
+        if split is None:
+            continue
+
+        feature_cols = split[0]
+
+        tables, labels, *rest = split
+        dataset = FencingDataset(tables, labels, feature_cols,
+                                 pad_flag,
+                                 names=rest[0] if rest else None,
+                                 augment=(split_name == 'train' and augment_train))
+        
+        n_features = dataset.n_features
+
+        g = torch.Generator().manual_seed(seed)
+        loaders[split_name] = DataLoader(
+            dataset, batch_size=batch_size,
+            shuffle=(split_name == 'train'),
+            collate_fn=pad_clips, generator=g, num_workers=num_workers)
+        datasets[split_name] = dataset
+
     return {'datasets': datasets,
             'loaders': loaders,
             'feature_cols': feature_cols,
-            'mean': mean,
-            'std': std,
-            'n_features': datasets['train'].n_features}
+            'n_features': n_features}
