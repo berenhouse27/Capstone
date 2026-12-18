@@ -1,6 +1,7 @@
 from functools import partial
 
 from pathlib import Path
+import json
 
 import numpy as np
 import pandas as pd
@@ -12,16 +13,16 @@ DROP_COLS = ['frame']      # frame index carries no pose information (and can le
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def load_split(split_dir: Path):
+def load_split(split_dir: Path) -> tuple:
     """
     Load every clip table in a split folder
         split_dir: folder like split_data/train, containing class folders of clip folders
 
-        return: tuple of (list of DataFrames, list of integer labels, list of clip names)
+    Return: tuple of (list of DataFrames, list of integer labels, list of clip names, class names to idx)
     """
 
-    CLASS_NAMES = ['left', 'right', 'simul']
-    CLASS_TO_IDX = {name: i for i, name in enumerate(CLASS_NAMES)}
+    class_names = ['left', 'right', 'simul']
+    class_to_idx = {name: i for i, name in enumerate(class_names)}
 
 
     tables, labels, clip_names = [], [], []
@@ -33,10 +34,10 @@ def load_split(split_dir: Path):
             table = table.loc[:, ~table.columns.str.endswith('_observed')]     # flags are rebuilt from NaN below
 
             tables.append(table)
-            labels.append(CLASS_TO_IDX[class_dir.name])
+            labels.append(class_to_idx[class_dir.name])
             clip_names.append(clip_dir.name)
 
-    return tables, labels, clip_names, CLASS_TO_IDX
+    return tables, labels, clip_names, class_to_idx
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
@@ -46,11 +47,13 @@ def get_feature_cols(tables: list[pd.DataFrame]) -> list[str]:
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def compute_norm_stats(tables: list[pd.DataFrame], feature_cols: list[str]):
+def compute_norm_stats(tables: list[pd.DataFrame], feature_cols: list[str]) -> tuple:
     """
-    Per-feature mean / std over every frame of every clip. NaN is ignored.
-    Call on the TRAIN tables only, then reuse for validation and test.
-        return: (mean, std) as numpy arrays shaped (n_features,)
+    Per-feature mean / std over every frame of every clip. NaN is ignored. Call on the TRAIN tables only, then reuse for validation and test.
+        tables: the training tables to compute norm for
+        feature_cols: the list of feature columns
+
+    Return: mean and std for each column
     """
     stacked = pd.concat([t[feature_cols] for t in tables]).to_numpy(dtype=np.float64)
     mean = np.nanmean(stacked, axis=0)
@@ -61,17 +64,39 @@ def compute_norm_stats(tables: list[pd.DataFrame], feature_cols: list[str]):
 
     return mean, std
 
+#-------------------------------------------------------------------------------------------------------------------------------
+
 def pool_side_stats(feature_cols, mean, std):
-    idx = {c: i for i, c in enumerate(feature_cols)}
-    for c, i in idx.items():
-        if c.startswith('left_'):
-            j = idx.get('right_' + c[len('left_'):])
+    idx = {column: index for index, column in enumerate(feature_cols)}
+    for column, index in idx.items():
+        if column.startswith('left_'):
+            j = idx.get('right_' + column[len('left_'):])
             if j is not None:
-                m = (mean[i] + mean[j]) / 2
-                var = (std[i]**2 + std[j]**2) / 2 + ((mean[i] - mean[j]) / 2)**2
-                mean[i] = mean[j] = m
-                std[i] = std[j] = np.sqrt(var)
+                m = (mean[index] + mean[j]) / 2
+                var = (std[index]**2 + std[j]**2) / 2 + ((mean[index] - mean[index]) / 2)**2
+                mean[index] = mean[j] = m
+                std[index] = std[j] = np.sqrt(var)
     return mean, std
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
+def fit_stats(train_tables, path):
+    feature_cols = get_feature_cols(train_tables)
+    mean, std = compute_norm_stats(train_tables, feature_cols)
+    mean, std = pool_side_stats(feature_cols, mean, std)
+    with open(path, 'w') as f:
+        json.dump({'feature_cols': feature_cols,
+                   'mean': mean.tolist(),
+                   'std': std.tolist()}, f)
+
+#-------------------------------------------------------------------------------------------------------------------------------
+
+def load_stats(path):
+    with open(path) as f:
+        s = json.load(f)
+    return (s['feature_cols'],
+            np.array(s['mean'], dtype=np.float32),
+            np.array(s['std'], dtype=np.float32))
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
@@ -82,14 +107,27 @@ class FencingDataset(Dataset):
               [0 : F]       standardized features (clipped to +-5), NaN -> 0 (the train mean)
               [last]        padding flag, 0 here, set to 1 by pad_clips_in_batch   (only if pad_flag)
         y: scalar long tensor
+
     If augment=True (train split only), each access returns a freshly altered copy of the clip.
     """
 
-    def __init__(self, tables, labels, feature_cols, pad_flag=True, names=None, augment=False):
+    def __init__(self, tables, labels, feature_cols, mean, std, pad_flag=True, names=None, mirror=True, augment=False):
+        """
+            tables: feature tables for each clip
+            labels: labels for each clip
+            feature_cols: feature columns used in tables
+            mean: mean values of training data
+            std: std of values for training data
+            pad_flag: pad clips out to the same length
+            sames: names of each clip
+            mirror: mirror data
+            augment: use augmentations on data (seperate from mirror)
+        """
         self.labels = torch.as_tensor(labels, dtype=torch.long)
         self.names = list(names) if names is not None else [str(i) for i in range(len(tables))]
         self.feature_cols = feature_cols
         self.pad_flag = pad_flag
+        self.mirror = mirror
         self.augment = augment
         self.n_features = len(feature_cols) + (1 if pad_flag else 0)
 
@@ -102,6 +140,7 @@ class FencingDataset(Dataset):
         for table in tables:
             values = table[feature_cols].to_numpy(dtype=np.float32)
             missing = np.isnan(values)
+            values = (values - mean) / std
             values = np.clip(values, -5, 5)                           
             values[missing] = 0.0                                     
             parts = [values]
@@ -116,17 +155,15 @@ class FencingDataset(Dataset):
     def __getitem__(self, idx):
         clip = self.clips[idx]
         label = self.labels[idx]
-        if self.augment:
-            if np.random.rand() < 0.5: 
+        if np.random.rand() < 0.5:
+            if self.mirror:
                 clip = self._mirror(clip)
-
-                if label == 'left':
-                    label = 'right'
-                elif label == 'right':
-                    label = 'left'
-            
-            clip = self._augment(clip)  
-                                              # stored clip is never modified
+                if label == 0:        # left -> right
+                    label = torch.tensor(1)
+                elif label == 1:      # right -> left
+                    label = torch.tensor(0)
+            if self.augment:
+                clip = self._augment(clip)
         return clip, label
     
 
@@ -152,7 +189,7 @@ class FencingDataset(Dataset):
         if len(x) - cut >= 12:
             x = x[cut:]
 
-        # # 2. Mild time stretch (velocity features are not rescaled, so keep the range small)
+        # # 2. Mild time stretch (velocity features are not rescaled)
         # new_T = max(12, int(round(len(x) * np.random.uniform(0.9, 1.1))))
         # x = F.interpolate(x.T.unsqueeze(0), size=new_T,
         #                   mode='linear', align_corners=False).squeeze(0).T
@@ -197,7 +234,7 @@ def class_weights(labels, n_classes: int = 3) -> torch.Tensor:
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_dataloaders(train=None, val=None, test=None, batch_size=16, seed=0,
+def build_dataloaders(train=None, val=None, test=None, stats_path='Data/data_split/norm_stats.json', batch_size=16, seed=0,
                       num_workers=0, pad_flag=True, augment_train=False):
     """
     train / val / test: each a (tables, labels, names) tuple, or None to skip.
@@ -205,7 +242,11 @@ def build_dataloaders(train=None, val=None, test=None, batch_size=16, seed=0,
     (the stats saved from the training run).
     """
 
-    feature_cols = get_feature_cols(train[0])
+    stats_path = Path(stats_path).resolve()
+
+    if train is not None and not stats_path.exists():
+        fit_stats(train[0], stats_path)          # first run only
+    feature_cols, mean, std = load_stats(stats_path)
 
     pad_clips = partial(pad_clips_in_batch, pad_flag=pad_flag)
 
@@ -216,24 +257,28 @@ def build_dataloaders(train=None, val=None, test=None, batch_size=16, seed=0,
         if split is None:
             continue
 
-        feature_cols = split[0]
-
         tables, labels, *rest = split
-        dataset = FencingDataset(tables, labels, feature_cols,
+        dataset = FencingDataset(tables, labels, feature_cols, mean, std,
                                  pad_flag,
                                  names=rest[0] if rest else None,
+                                 mirror=(split_name == 'train'),
                                  augment=(split_name == 'train' and augment_train))
         
         n_features = dataset.n_features
 
         g = torch.Generator().manual_seed(seed)
         loaders[split_name] = DataLoader(
-            dataset, batch_size=batch_size,
-            shuffle=(split_name == 'train'),
-            collate_fn=pad_clips, generator=g, num_workers=num_workers)
+                                        dataset, 
+                                        batch_size=batch_size,
+                                        shuffle=(split_name == 'train'),
+                                        collate_fn=pad_clips, 
+                                        generator=g, 
+                                        num_workers=num_workers)
         datasets[split_name] = dataset
 
     return {'datasets': datasets,
             'loaders': loaders,
             'feature_cols': feature_cols,
             'n_features': n_features}
+
+

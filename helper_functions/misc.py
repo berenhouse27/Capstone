@@ -1,6 +1,8 @@
 from pathlib import Path
 import subprocess
 from IPython.display import Video, display
+import shutil
+import random
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
@@ -65,7 +67,7 @@ def split_data(data_folder: Path,
 
 def convert_video(input_path):
     input_path = Path(input_path)
-    output_dir = Path(f'../Data/converted_videos/{input_path.stem}')
+    output_dir = Path(f'../Data/converted_videos/{input_path.stem}').resolve()
     output_dir.mkdir(exist_ok=True, parents=True)
 
     if input_path.suffix == '.avi': 
@@ -91,9 +93,9 @@ def convert_video(input_path):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def display_video(clip_name, clip_type):
-    plain_videos = Path('../Data/labeled-touches')
-    annotated_videos = Path('../Data/pose-data')
+def display_video(data_dir, clip_name, clip_type):
+    plain_videos = data_dir / 'labeled-touches'
+    annotated_videos = data_dir / 'pose-data'
 
     clip_class = clip_name[:-4]
 
@@ -102,7 +104,7 @@ def display_video(clip_name, clip_type):
     annotated_path = annotated_videos / clip_class / clip_name / f'{clip_name}.avi'
 
     if clip_type == 'plain' or clip_type == 'both':
-        display(Video(convert_video(plain_path)))
+        display(Video(convert_video(plain_path), embed=True))
 
     if clip_type == 'annotated' or clip_type == 'both':
         display(Video(convert_video(annotated_path), embed=True))

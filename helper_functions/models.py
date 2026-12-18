@@ -240,7 +240,7 @@ def new_results() -> dict:
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def save_and_load_results(path: Path, results=None, overwrite=False):
+def save_and_load_history(path: Path, results=None, overwrite=False):
 
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -308,7 +308,7 @@ def load_checkpoint(model, model_path: Path, device, optimizer=None, scheduler=N
     return start_epoch, best_score
 
 #-------------------------------------------------------------------------------------------------------------------------------
-#----------------------------- Training and Testing ----------------------------------------------------------------------------
+#----------------------------- Training ----------------------------------------------------------------------------------------
 #-------------------------------------------------------------------------------------------------------------------------------
 
 def train_step(model, dataloader, loss_fn, optimizer, device, max_grad_norm: float = 1.0):
@@ -399,7 +399,7 @@ def train(model: torch.nn.Module,
     if save:
         start_epoch, best_score = load_checkpoint(model, model_path, device, optimizer=optimizer, scheduler=scheduler)
         if start_epoch > 0 and result_path.is_file():
-            previous = save_and_load_results(path=result_path)
+            previous = save_and_load_history(path=result_path)
             for key, value in previous.items():
                 if key in history and isinstance(value, list):
                     history[key] = value[:start_epoch]
@@ -448,9 +448,9 @@ def train(model: torch.nn.Module,
 
         if save:
             save_model_state(model, optimizer, epoch, model_path, scheduler, extra={"best_score": best_score})
-            save_and_load_results(path=result_path, results=history, overwrite=True)
+            save_and_load_history(path=result_path, results=history, overwrite=True)
 
-        if epochs_without_improvement >= patience:
+        if (patience is not None) and (epochs_without_improvement >= patience):
             print(f"Early stopping at epoch {epoch}: no validation F1 improvement for {patience} epochs")
             break
 

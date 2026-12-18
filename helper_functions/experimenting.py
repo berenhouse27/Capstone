@@ -1,6 +1,7 @@
 import torch
 from torch import nn
-
+from torch.optim.lr_scheduler import (ReduceLROnPlateau, LinearLR, CosineAnnealingLR, SequentialLR)
+from torch.optim import (Adam, AdamW)
 import numpy as np
 import pandas as pd
 
@@ -17,15 +18,25 @@ from IPython.display import clear_output
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-from .model_functions import (ROWNet, ResTCNClassifier, FocalLoss, load_checkpoint, train)
+from .models import (ROWNet, ResTCNClassifier, FocalLoss, load_checkpoint, train)
 
-from .load_data import class_weights, build_dataloaders
+from .loading_data import class_weights, build_dataloaders
 
 #-------------------------------------------------------------------------------------------------------------------------------
 #----------------------------- Building Components -----------------------------------------------------------------------------
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_model(config, feature_cols, device='cpu'):
+def build_model(config:dict, feature_cols:list, device:str = 'cpu'):
+    """
+    Create and return the model specified in the configuration
+        config: the configuration settings for the experiment 
+        feature_cols: the names of the feature columns
+        device: the device to put the model on
+
+    Return: the model object specified in the configuration
+    """
+
+    # Build the ROWNet architecture
     if config['model'] == 'rownet':
         return ROWNet(
             feature_cols,
@@ -34,6 +45,7 @@ def build_model(config, feature_cols, device='cpu'):
             block_dropout=config["block_dropout"]
         ).to(device)
 
+    # Build the ResTCN architecture
     elif config['model'] == 'restcn':
         return ResTCNClassifier(input_shape=len(feature_cols) + 1,
                                 hidden_units=config['hidden'],
@@ -46,44 +58,73 @@ def build_model(config, feature_cols, device='cpu'):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_loss(config, train_labels, device='cpu'):
-
+def build_loss(config:dict, train_labels:list, device:str = 'cpu'):
+    """
+    Create and return the loss function specified in the configuration
+            config: the configuration settings for the experiment
+            train_labels: the list of training data labels 
+            device: the device to use
+    
+    Return: the loss function object specified in the configuration
+    """
     weights = class_weights(train_labels).to(device)
 
     loss_type = config["loss"]
 
+    # Build weighted cross entropy loss with smoothing
     if loss_type == "weighted_ce":
         return nn.CrossEntropyLoss(
             weight=weights,
             label_smoothing=config['label_smoothing']
         )
 
+    # Build cross entropy loss
     elif loss_type == "standard_ce":
         return nn.CrossEntropyLoss()
 
+    # Build weighted cross entropy loss, no smoothing
     elif loss_type == "weighted_ce_no_smooth":
         return nn.CrossEntropyLoss(weight=weights)
 
+    # Build focal loss 
     elif loss_type == "focal_loss":
         return FocalLoss(gamma=config['gamma'])
 
+    # Build weighted focal loss
     elif loss_type == "weighted_focal":
-        return FocalLoss(weight=weights, gamma=config['gamma'])
+        return FocalLoss(weight=weights, 
+                         gamma=config['gamma'])
 
     else:
         raise ValueError(f"Unknown loss: {loss_type}")
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_scheduler(optimizer, config):
+def build_scheduler(optimizer, config:dict):
+    """
+    Create and return the scheduler specified in the configuration
+            optimizer: the optimizer object being used
+            config: the configuration settings for the experiment
+    
+    Return: the scheduler object specified in the configuration
+    """
+
+    # Buld Reduce on Plateau scheduler
     if config["scheduler"] == 'reduce_on_plateau':
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        scheduler = ReduceLROnPlateau(
                 optimizer,
-                mode="min",
-                factor=0.5,
-                patience=config["scheduler_patience"],
-                min_lr=1e-5
+                mode=config.get('plateau_mode', 'max'),
+                factor=config.get('plateau_factor', 0.5),
+                patience=config.get("plateau_patience", 8),
+                min_lr=config.get("plateau_min_lr", 1e-5) 
             )
+
+    # Build Cosine Annealing scheduler
+    elif config["scheduler"] == 'cosine_annealing':
+        warm = LinearLR(optimizer, start_factor=0.1, total_iters=5)
+        cos = CosineAnnealingLR(optimizer, T_max=config["epochs"] - 5, eta_min=1e-6)
+        scheduler = SequentialLR(optimizer, [warm, cos], milestones=[5])
+
     else:
         print("Scheduler not implemented")
         return None
@@ -92,37 +133,57 @@ def build_scheduler(optimizer, config):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_optimizer(model, config):
+def build_optimizer(model, config:dict):
+    """
+        Create and return the optimizer specified in the configuration
+                model: the model object being used
+                config: the configuration settings for the experiment
+        
+                return: the optimizer object specified in the configuration
+    """
 
+    # Build AdamW optimizer
     if config['optimizer'] == 'AdamW':
-        optimizer = torch.optim.AdamW(
-                            model.parameters(),
-                            lr=config["lr"],
-                            weight_decay=config["weight_decay"]
-                        ) 
-    
-    elif config['optimizer'] == 'Adam':
-        optimizer = torch.optim.Adam(
-                            model.parameters(),
-                            lr=config["lr"],
-                            weight_decay=config["weight_decay"]
-                        ) 
-            
-    else:
-        print('OPTIMIZER NOT IMPLEMENTED')
+        return AdamW(
+                    model.parameters(),
+                    lr=config["lr"],
+                    weight_decay=config["weight_decay"]
+                ) 
 
-    return optimizer
+    # Build Adam optimizer
+    elif config['optimizer'] == 'Adam':
+        return Adam(
+                    model.parameters(),
+                    lr=config["lr"],
+                    weight_decay=config["weight_decay"]
+                ) 
+    
+    else:
+        raise ValueError('OPTIMIZER HAS NOT BEEN IMPLEMENTED')
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def build_training_components(model, config, train_labels, device='cpu'):
+def build_training_components(model, config:dict, train_labels:list, device='cpu'):
+    """
+    Build and return the loss_function, optimizer, and scheduler specified in the config
+        model: the model object being used
+        config: the configuration settings for the experiment
+        train_labels: the list of training data labels
+        device: the device to use
+
+    Return: tuple of (optimizer, scheduler, loss function)
+    """
+
+    # Build optimizer
     optimizer = build_optimizer(model, config)
 
+    # Build scheduler, if specified in config
     if config["scheduler"]:
         scheduler = build_scheduler(optimizer, config)
     else:
         scheduler = None
 
+    # Build loss function
     loss_fn = build_loss(config, train_labels, device=device)
 
     return optimizer, scheduler, loss_fn
@@ -131,7 +192,11 @@ def build_training_components(model, config, train_labels, device='cpu'):
 #----------------------------- Running Experiments -----------------------------------------------------------------------------
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def set_seed(seed):
+def set_seed(seed:int) -> None:
+    """
+    Set all randomized modules to a seed for experiments
+        seed: the seed used in the experiment
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -144,12 +209,21 @@ def set_seed(seed):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def evaluate_model(model, dataloader, device='cpu'):
+def evaluate_model(model, dataloader, device='cpu') -> dict:
+    """
+    Run the model on a dataloader and return the accuracy and F1 scores
+        model: the model object being evaluated
+        dataloader: the dataloader object to evaluate on
+        device: the device to use
+
+    Return: dictionary with keys 'accuracy' and 'macro_f1', holding the scores 
+    """
     model.eval()
 
     predictions = []
     targets = []
 
+    # Run the model and collect predictions
     with torch.inference_mode():
         for X, y in dataloader:
             X = X.to(device)
@@ -160,7 +234,8 @@ def evaluate_model(model, dataloader, device='cpu'):
             predictions.extend(preds.cpu().numpy())
             targets.extend(y.numpy())
 
-    return {
+    # Calculate the accuracy and f1 score
+    scores = {
         "accuracy": accuracy_score(targets, predictions),
         "macro_f1": f1_score(
             targets,
@@ -170,11 +245,27 @@ def evaluate_model(model, dataloader, device='cpu'):
         )
     }
 
+    return scores
+
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip_existing_exp = True):
+def run_experiment(config:dict, seed:int, experiment_name:str, split_data:dict, device:str = 'cpu', skip_existing_exp:bool = True) -> dict:
+    """
+    Prepare and run the experiment outlined in the configuration, saving the results
+        config: the configuration for the experiment
+        seed: the seed to use
+        experiment_name: the name of the experiment (ie. hidden_unit_64)
+        split_data: dictionary holding the (tables, labels, names) for train and val sets
+        device: the device to run on
+        skip_existing_exp: if set to true, skip training runs that have the same experiment + seed as an existing saved experiment
+
+    Return: dictionary containing the config, experiment_name, seed, val acc/f1, total epochs, best epoch, and training time
+    """
+
+    # Set seed for experiment
     set_seed(seed)
 
+    # Create the output directory for the results
     run_dir = Path("experiments") / experiment_name / f"seed_{seed}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -191,22 +282,26 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
     val_loader = data["loaders"]["val"]
 
     # Build model and training components
-    model = build_model(config=config, feature_cols=data["feature_cols"], device=device)
-
+    model = build_model(config=config, 
+                        feature_cols=data["feature_cols"], 
+                        device=device)
     optimizer, scheduler, loss_fn = build_training_components(
-        model,
-        config,
-        split_data["train"][1]
-    )
+                                                                model,
+                                                                config,
+                                                                split_data["train"][1]
+                                                            )
 
+    # Paths for the model and result file
     checkpoint_path = run_dir / "checkpoint.pt"
     result_json = run_dir / f'{run_dir.name}.json'
 
+    # If skipping existing experiment seeds, collect the seed's existing data to use in evaluating overall performance 
     if skip_existing_exp and result_json.is_file():
         print(f'SKIPPED TRAINING: {experiment_name} seed {seed}')
         with result_json.open('r') as f:
             history = json.load(f)
-    
+
+    # Train the model and record the training/validation history
     else:
         history = train(
             model=model,
@@ -236,9 +331,10 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
         scheduler=scheduler
     )
 
-    # Evaluate on validation data
+    # Evaluate the best checkpoint on validation data
     metrics = evaluate_model(model=model, dataloader=val_loader, device=device)
 
+    # Clear the notebook display of training progress to make room for next experiment
     clear_output(wait=True)
 
     return {
@@ -254,10 +350,21 @@ def run_experiment(config, seed, experiment_name, split_data, device='cpu', skip
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), device='cpu', skip_existing_exp=True):
+def run_sweep(baseline:dict, experiments:dict, split_data:dict, seeds=(11, 22, 33), device:str = 'cpu', skip_existing_exp:bool = True) -> pd.DataFrame:
+    """
+    Run a full sweep of experiments, performing each trial on multiple seeds 
+        baseline: the baseline configuration dictionary
+        experiments: dictionary of experiments with names and details of what parameters to change
+        split_data: dictionary holding the (tables, labels, names) for train and val sets
+        seeds: the set of seeds to run each experiment on
+        device: the device to run on
+        skip_existing_exp: if set to true, skip training for runs that have the same experiment + seed as an existing saved experiment
 
+    Return: Dataframe containing the evaluation results for each experimental run on each seed
+    """
     results = []
 
+    # Loop through each experiment, overidding the baseline configuration file with the experimental changes
     for experiment_name, overrides in experiments.items():
         config = {**baseline, **overrides}
 
@@ -266,6 +373,7 @@ def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), device='cpu
         current_mean_f1 = 0
         current_mean_epochs = 0
 
+        # Run each experiment on every seed
         for seed in seeds:  
             print(f"\nCurrent Experiment: {experiment_name} | Mean F1: {current_mean_f1:0.5f} | Mean Epochs: {current_mean_epochs:0.2f}")
             print(f"\nCurrent Seed: {seed}")
@@ -287,6 +395,7 @@ def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), device='cpu
             current_mean_f1 = np.mean(f1_scores)
             current_mean_epochs = np.mean(epochs)
 
+        # Save the experiment's configuration in the experiment directory as a json file
         config_path = Path(f'experiments/{experiment_name}/{experiment_name}_config.json')
         with config_path.open('w') as f:
             json.dump(config, f, indent=2)
@@ -296,7 +405,13 @@ def run_sweep(baseline, experiments, split_data, seeds=(11, 22, 33), device='cpu
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def summarize_results(results):
+def summarize_results(results:pd.DataFrame):
+    """
+    Summarize each experiment's results across all seeds
+        results: the results dataframe as returned by 'run_sweep'
+
+    Return: Experiment results with each metric aggregated across seeds 
+    """
     summary = (
         results.groupby("experiment")
         .agg(
@@ -316,8 +431,17 @@ def summarize_results(results):
 #----------------------------- Loading Seeds -----------------------------------------------------------------------------------
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def rank_seeds(experiment_name):
-    experiment_folder = Path(f'experiments/{experiment_name}')
+def rank_seeds(experiment_name:str, experiment_folder:Path = None) -> list:
+    """"
+    Look through an experiment's seed histories and rank their performance
+        experiment_name: the experiment's name
+        experiment_folder: the folder containing each seed's results for that experiment
+
+    return: List of seeds and their val f1, sorted by the val f1 score
+    """
+    if experiment_folder is None:
+        experiment_folder = Path(f'experiments/{experiment_name}')
+
     seeds = []
     for seed in experiment_folder.iterdir():
         if not seed.is_dir():
@@ -329,7 +453,7 @@ def rank_seeds(experiment_name):
 
         best_val_f1 = max(seed_results['val_f1'])
 
-        seeds.append((seed, best_val_f1))
+        seeds.append((seed.stem, best_val_f1))
 
     seeds.sort(key=lambda seed: seed[1], reverse=True)
 
@@ -337,30 +461,44 @@ def rank_seeds(experiment_name):
 
 #-------------------------------------------------------------------------------------------------------------------------------
 
-def load_seed(experiment_name, seed, split_data, device='cpu'):
+def load_seed(experiment_name, seed, feature_cols, split_data=None, device='cpu') -> dict:
+    """
+    Load a specific seed's model, data, and training components based on the experiment's configuration file
+        experiment_name: the experiment's name
+        seed: the seed to load
+        feature_cols: the list of feature columns
+        split_data: the data used when training (required to build components)
+        device: the device to use
+
+    Return: dictionary with model, data, and training components
+    """
 
     config_path = Path(f'experiments/{experiment_name}/{experiment_name}_config.json')
     with config_path.open('r') as f:
         config = json.load(f) 
 
     set_seed(seed)
-    
-    data = build_dataloaders(train=split_data['train'],
-                             val=split_data['val'],
-                             test=split_data['test'],
-                             batch_size=config['batch_size'],
-                             seed=seed,
-                             augment_train=config['augment_train'])
-    
-    feature_cols = data['feature_cols']
-    
+
     model = build_model(config=config,
-                        feature_cols=feature_cols)
+                            feature_cols=feature_cols)
+    
+    if split_data:
+        data = build_dataloaders(train=split_data['train'],
+                                val=split_data['val'],
+                                test=split_data['test'],
+                                batch_size=config['batch_size'],
+                                seed=seed,
+                                augment_train=config['augment_train'])    
 
-    optimizer, scheduler, loss_fn = build_training_components(model=model,
-                                                              config=config,
-                                                              train_labels=split_data['train'][1])
 
+        optimizer, scheduler, loss_fn = build_training_components(model=model,
+                                                                config=config,
+                                                                train_labels=split_data['train'][1])
+
+    else:
+        data, optimizer, scheduler, loss_fn = None, None, None, None
+
+    
     model_path = Path(f"experiments/{experiment_name}/seed_{seed}/checkpoint_best.pt")
 
     load_checkpoint(model=model,
