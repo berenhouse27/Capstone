@@ -4,10 +4,6 @@ Data/
 
 __pycache__/
 
-models/
-
-experiments/
-
 old_experiments/
 
 torchinductor_blake/
