@@ -1,0 +1,16 @@
+{
+  "model": "rownet",
+  "lr": 0.001,
+  "weight_decay": 0.1,
+  "batch_size": 16,
+  "hidden": 64,
+  "dropout": 0.5,
+  "block_dropout": 0.25,
+  "loss": "focal_loss",
+  "gamma": 3,
+  "epochs": 200,
+  "early_stopping_patience": 25,
+  "optimizer": "AdamW",
+  "scheduler": "reduce_on_plateau",
+  "augment_train": false
+}
