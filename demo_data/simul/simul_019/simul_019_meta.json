@@ -1,0 +1,9 @@
+{
+  "fps": 60.0,
+  "n_frames": 90,
+  "clip_id": "simul_019",
+  "label": "simul",
+  "scaler": 1071.16,
+  "left_weapon_hand": "right_hand",
+  "right_weapon_hand": "right_hand"
+}

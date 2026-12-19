@@ -1,0 +1,9 @@
+{
+  "fps": 30.0,
+  "n_frames": 27,
+  "clip_id": "right_092",
+  "label": "right",
+  "scaler": 670.7,
+  "left_weapon_hand": "right_hand",
+  "right_weapon_hand": "right_hand"
+}
